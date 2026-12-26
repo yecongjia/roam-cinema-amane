@@ -29,6 +29,7 @@ import com.roamcinema.app.data.MetadataDetailResponse
 import com.roamcinema.app.data.MetadataItem
 import com.roamcinema.app.data.MovieMapper
 import com.roamcinema.app.data.MovieUi
+import com.roamcinema.app.domain.ActorCatalog
 import com.roamcinema.app.domain.ActiveSource
 import com.roamcinema.app.domain.AdjustmentKind
 import com.roamcinema.app.domain.AppPhase
@@ -108,6 +109,10 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
     val exoPlayer: ExoPlayer get() = player
 
     private val bag = RandomBag<MetadataItem>()
+    /** 仅演员模式使用的独立随机袋；退出或回到全库时丢弃，重新进入从新一轮开始。 */
+    private var actorBag = RandomBag<MetadataItem>()
+    /** 当前演员的足迹从整条放映足迹的哪个位置开始；在这之前的全库历史只供退出后回看。 */
+    private var actorTrailStart = 0
     /** 本次进程里真实看过的足迹，回看不经随机袋、不重新取流，也不落盘。 */
     private val trail = PlaybackTrail<PreparedMovie>()
     private var catalogItems: List<MetadataItem> = emptyList()
@@ -119,6 +124,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var searchPickJob: Job? = null
     private var actorJob: Job? = null
+    private var actorSwitchJob: Job? = null
     private var noticeJob: Job? = null
     private var controlsJob: Job? = null
     private var hintJob: Job? = null
@@ -302,6 +308,8 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         searchPickJob?.cancel()
         searchPickJob = null
         actorJob?.cancel()
+        actorSwitchJob?.cancel()
+        actorSwitchJob = null
         controlsJob?.cancel()
         hintJob?.cancel()
         adjustmentJob?.cancel()
@@ -317,6 +325,8 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         catalogItems = emptyList()
         searchIndex = null
         bag.reset(emptyList())
+        actorBag = RandomBag()
+        actorTrailStart = 0
         player.stop()
         player.clearMediaItems()
         container.activeConnection.value = settings
@@ -454,21 +464,29 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private data class CandidateResult(val prepared: PreparedMovie?, val failure: String?)
+    private data class CandidateResult(
+        val prepared: PreparedMovie?,
+        val failure: String?,
+        val item: MetadataItem? = null,
+    )
 
     /** 仅在当前一轮尚未抽过的候选中按需尝试；失败就继续抽下一个，绝不提前访问下一部。 */
-    private suspend fun prepareNextCandidate(gen: Int): CandidateResult {
+    private suspend fun prepareNextCandidate(gen: Int, pool: RandomBag<MetadataItem> = bag): CandidateResult {
         var lastError: String? = null
-        val capacity = if (bag.remainingCount == 0) bag.size else bag.remainingCount
-        for (i in 0 until capacity) {
-            if (gen != generation) return CandidateResult(null, null)
-            val item = bag.next() ?: break
+        val previous = pool.lastEmitted
+        while (gen == generation) {
+            val item = pool.next() ?: break
+            // 新一轮若只剩刚播完的那一部，不能把它当作“下一部”紧挨着重播。
+            if (item == previous) break
             try {
                 val prepared = prepareMovie(item, gen) ?: return CandidateResult(null, null)
-                return CandidateResult(prepared, null)
+                return CandidateResult(prepared, null, item)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (gen != generation) return CandidateResult(null, null)
+                // 播不了的候选从整副签里剔除；本轮用尽后仍可继续抽下一个可用轮次，且不破坏首尾不重复。
+                pool.discard(item)
                 lastError = userMessage(e)
             }
         }
@@ -573,11 +591,14 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         if (current.phase != AppPhase.READY) return
         scrubActive = false
         // 播不了的那一项不属于可回看的足迹；自动跳过时再从袋里取另一部。
+        val actorMode = current.actorName != null
         trail.discardCurrent()
-        preparedForCurrent = trail.current?.value
+        preparedForCurrent = trail.current?.value.takeUnless { actorMode && trail.currentIndex < actorTrailStart }
         consecutiveFailures += 1
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             controlsJob?.cancel()
+            actorBag = RandomBag()
+            actorTrailStart = 0
             _ui.update {
                 it.copy(
                     phase = AppPhase.ERROR,
@@ -592,6 +613,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                     controlsVisible = false,
                     playbackPhase = PlaybackPhase.ERROR,
                     frameReady = false,
+                    actorName = null,
                 )
             }
             return
@@ -676,7 +698,9 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 // 手动选片也是新看的一部：截断当前位置之后的旧去向，但保留之前的足迹供下滑回看。
                 trail.rememberPosition(playbackPositionForTrail())
                 trail.record(prepared)
-                _ui.update { it.copy(searchPickId = null) }
+                actorBag = RandomBag()
+                actorTrailStart = 0
+                _ui.update { it.copy(searchPickId = null, actorName = null) }
                 searchPickJob = null
                 startPrepared(prepared)
             } catch (e: CancellationException) {
@@ -731,7 +755,12 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             startPrepared(entry.value, startPositionMs = entry.positionMs)
             return
         }
-        if (bag.size <= 1) {
+        if (current.actorName != null) {
+            if (actorBag.size <= 1) {
+                showNotice("这位演员目前只有这一部影片。")
+                return
+            }
+        } else if (bag.size <= 1) {
             showNotice("片库里只有这一部影片。")
             return
         }
@@ -744,7 +773,12 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
     fun requestPrevious() {
         val current = _ui.value
         if (current.phase != AppPhase.READY || current.switching || current.settingsOpen || current.searchOpen || current.movie == null) return
-        if (!trail.canGoBack) {
+        if (current.actorName != null) {
+            if (trail.currentIndex <= actorTrailStart) {
+                showNotice("这已经是这位演员随机队列的起点，没有上一部了。")
+                return
+            }
+        } else if (!trail.canGoBack) {
             showNotice("这已经是第一部，没有上一部了。")
             return
         }
@@ -753,6 +787,142 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         val entry = trail.previous() ?: return
         startPrepared(entry.value, startPositionMs = entry.positionMs)
     }
+
+    /**
+     * 点侧栏演员头像：优先换到这位演员的另一部作品并开启专属随机队列。
+     * 这里不预取整列作品：只按需协商直通，播不了的候选跳过；若一个都换不了，当前画面与声音不动。
+     */
+    fun playRandomByActor(rawName: String) {
+        val name = rawName.trim()
+        val current = _ui.value
+        if (name.isEmpty() || current.phase != AppPhase.READY || current.switching || current.settingsOpen ||
+            current.searchOpen || current.source == null || current.movie == null || current.actorName == name
+        ) return
+        val currentMovie = current.movie
+        val candidates = ActorCatalog.filmsWithActor(catalogItems, name)
+        if (candidates.isEmpty()) {
+            showNotice("片库资料里没有 $name 的其他影片。")
+            return
+        }
+        val currentItem = candidates.firstOrNull { it.id == currentMovie.id }
+        val currentBelongs = ActorCatalog.hasActor(currentMovie, name)
+        if (currentBelongs && candidates.size == 1) {
+            val onlyBag = RandomBag<MetadataItem>()
+            onlyBag.reset(candidates)
+            currentItem?.let { onlyBag.markPlayed(it) }
+            actorBag = onlyBag
+            trail.discardForward()
+            actorTrailStart = trail.currentIndex
+            _ui.update { it.copy(actorName = name, hasNextInTrail = trail.canGoForward) }
+            showNotice("$name 目前只有这一部影片，已进入演员随机。")
+            return
+        }
+
+        val before = current
+        val gen = generation
+        controlsJob?.cancel()
+        scrubActive = false
+        trail.rememberPosition(playbackPositionForTrail())
+        player.playWhenReady = false
+        _ui.update {
+            it.copy(
+                switching = true, source = null, playbackPhase = PlaybackPhase.BUFFERING,
+                frameReady = false, controlsVisible = false, scrubbing = false, scrubTargetMs = null,
+                seekHint = null, playIntent = true, videoDecoder = null, audioDecoder = null, videoHardware = null,
+                errorKind = null, errorTitle = null, errorMessage = null,
+            )
+        }
+        actorSwitchJob?.cancel()
+        actorSwitchJob = viewModelScope.launch {
+            try {
+                val candidateBag = RandomBag<MetadataItem>()
+                candidateBag.reset(candidates)
+                if (currentBelongs) currentItem?.let { candidateBag.markPlayed(it) }
+                val result = prepareNextCandidate(gen, candidateBag)
+                if (gen != generation) return@launch
+                val next = result.prepared
+                val chosenItem = result.item
+                if (next != null && chosenItem != null) {
+                    // next() 已把这一部移出本轮；再标记一次让袋记住它是刚刚抽到的影片。
+                    candidateBag.markPlayed(chosenItem)
+                    actorBag = candidateBag
+                    bag.markPlayed(chosenItem)
+                    trail.record(next)
+                    actorTrailStart = trail.currentIndex
+                    _ui.update { it.copy(actorName = name) }
+                    startPrepared(next)
+                    return@launch
+                }
+                if (currentBelongs) {
+                    // 其他作品都取不到直通源时仍可进入这位演员的队列，当前画面和声音完全不动。
+                    // 这次探测已穷尽其余候选；只把确实可播的当前片留在袋中，下一次上滑才不会反复撞坏片。
+                    val playableNow = RandomBag<MetadataItem>()
+                    playableNow.reset(listOfNotNull(currentItem))
+                    currentItem?.let { playableNow.markPlayed(it) }
+                    actorBag = playableNow
+                    trail.discardForward()
+                    actorTrailStart = trail.currentIndex
+                    _ui.update {
+                        it.copy(
+                            switching = false, source = before.source, playbackPhase = before.playbackPhase,
+                            frameReady = before.frameReady, videoDecoder = before.videoDecoder,
+                            audioDecoder = before.audioDecoder, videoHardware = before.videoHardware,
+                            playIntent = before.playIntent, positionMs = safePosition(),
+                            durationMs = safeDuration(before.durationMs), bufferedMs = before.bufferedMs,
+                            controlsVisible = before.controlsVisible, actorName = name,
+                            hasNextInTrail = trail.canGoForward,
+                        )
+                    }
+                    player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    showNotice("其他作品暂不可直通，已进入 $name 的演员随机。")
+                } else {
+                    _ui.update { cur ->
+                        cur.copy(
+                            switching = false, source = before.source, playbackPhase = before.playbackPhase,
+                            frameReady = before.frameReady, videoDecoder = before.videoDecoder,
+                            audioDecoder = before.audioDecoder, videoHardware = before.videoHardware,
+                            playIntent = before.playIntent, positionMs = safePosition(),
+                            durationMs = safeDuration(before.durationMs), bufferedMs = before.bufferedMs,
+                            controlsVisible = before.controlsVisible,
+                        )
+                    }
+                    player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    showNotice("没能进入 $name 的演员随机：" + (result.failure ?: "没有可用候选。"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == generation) {
+                    _ui.update { cur ->
+                        cur.copy(
+                            switching = false, source = before.source, playbackPhase = before.playbackPhase,
+                            frameReady = before.frameReady, videoDecoder = before.videoDecoder,
+                            audioDecoder = before.audioDecoder, videoHardware = before.videoHardware,
+                            playIntent = before.playIntent, positionMs = safePosition(),
+                            durationMs = safeDuration(before.durationMs), bufferedMs = before.bufferedMs,
+                            controlsVisible = before.controlsVisible,
+                        )
+                    }
+                    player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    showNotice("没能进入 $name 的演员随机：" + userMessage(e))
+                }
+            }
+        }
+    }
+
+    /** 只退出演员限定，不改 MediaItem、不 seek、不重播；下一部按全库随机袋继续。 */
+    fun exitActorQueue() {
+        val current = _ui.value
+        if (current.phase != AppPhase.READY || current.actorName == null || current.switching ||
+            current.source == null || current.settingsOpen || current.searchOpen
+        ) return
+        // 如果是在演员队列中段退出，后面的演员未来不能再当作“全库随机”的结果。
+        trail.discardForward()
+        actorBag = RandomBag()
+        actorTrailStart = 0
+        _ui.update { if (it.phase == AppPhase.READY) it.copy(actorName = null, hasNextInTrail = false) else it }
+    }
+
 
     /** 结束的影片下次回到这里从头放；其余保留离开时的位置。 */
     private fun playbackPositionForTrail(): Long =
@@ -784,9 +954,10 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 errorMessage = null,
             )
         }
+        val actorDraw = before.actorName != null
         advanceJob = viewModelScope.launch {
             val result = try {
-                prepareNextCandidate(gen)
+                prepareNextCandidate(gen, if (actorDraw) actorBag else bag)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -795,12 +966,15 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != generation) return@launch
             val next = result.prepared
             if (next != null) {
+                if (actorDraw) result.item?.let { bag.markPlayed(it) }
                 trail.record(next)
                 startPrepared(next)
                 return@launch
             }
             val failure = result.failure ?: "没有可用的候选影片。"
             if (automatic) {
+                actorBag = RandomBag()
+                actorTrailStart = 0
                 _ui.update {
                     it.copy(
                         phase = AppPhase.ERROR,
@@ -815,6 +989,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         controlsVisible = false,
                         playbackPhase = PlaybackPhase.ERROR,
                         frameReady = false,
+                        actorName = null,
                     )
                 }
             } else {
@@ -836,7 +1011,12 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
-                showNotice("这次没能换到下一部：$failure")
+                val onlyOne = if (actorDraw) actorBag.size <= 1 else bag.size <= 1
+                if (onlyOne) {
+                    showNotice(if (actorDraw) "这位演员目前只有这一部影片。" else "片库里只有这一部影片。")
+                } else {
+                    showNotice("这次没能换到下一部：$failure")
+                }
             }
         }
     }
@@ -861,6 +1041,8 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         }
         consecutiveFailures = 0
         bag.reset(catalogItems)
+        actorBag = RandomBag()
+        actorTrailStart = 0
         trail.reset()
         _ui.update {
             it.copy(
@@ -873,6 +1055,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 playbackPhase = PlaybackPhase.BUFFERING,
                 hasNextInTrail = false,
                 videoAspectRatio = null,
+                actorName = null,
             )
         }
         advance(automatic = true, failureContext = null)

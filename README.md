@@ -1,6 +1,8 @@
-# 漫游 ROAM 2.2.0
+# 漫游 ROAM 2.3.0
 
-把 Amane 片库变成一台随机放映机。打开就在手机上播一部；中间上滑换片，下滑回到刚才看过的上一部；想找特定的片子时，直接在播放器里搜索。
+把 Amane 片库变成一台随机放映机。打开就在手机上播一部；中间上滑换片，下滑回到刚才看过的上一部；展开内屏，点演员头像还能只随机看这位演员的作品。
+
+> **2.3.0 已发布（2026-12-27）：**展开内屏点演员头像，进入该演员的专属随机队列；上滑只换这位演员的下一部，下滑按演员队列回看，点「演员随机 · 演员名 ×」原位退出回全库。本版还让全屏视频输出面在切换时保持稳定，修复 Fold8 内屏进入全屏黑屏的问题。用户已在 Fold8 真机确认问题修复、演员功能符合预期；实现和自动验收见 [2.3.0 验证记录](docs/VERIFICATION_2.3.0.md)。
 
 **影片走 Emby，资料走 Amane。** Amane 只提供片单、海报与资料；Emby 是唯一的视频取流路径；Media3 ExoPlayer 在 App 内直接播放，由手机的 MediaCodec 解码，不跳转外部播放器。App 不包含 SMB 客户端、Amane 插件取流、预加载或转码回退，也不会为下一部额外读取老硬盘。
 
@@ -16,9 +18,9 @@
 
 ## 安装与首次连接
 
-安装包：[`roam-cinema-2.2.0.apk`](https://github.com/yecongjia/roam-cinema-amane/releases/download/v2.2.0/roam-cinema-2.2.0.apk)，14,395,162 字节，Android 8.0（API 26）及以上。
+安装包：[`roam-cinema-2.3.0.apk`](https://github.com/yecongjia/roam-cinema-amane/releases/download/v2.3.0/roam-cinema-2.3.0.apk)，14,395,166 字节，Android 8.0（API 26）及以上。
 
-1. 把 APK 传到手机后点开，允许从这一来源安装；或在电脑上运行 `adb install -r roam-cinema-2.2.0.apk`。
+1. 把 APK 传到手机后点开，允许从这一来源安装；或在电脑上运行 `adb install -r roam-cinema-2.3.0.apk`。
 2. 打开「漫游」，在「连接你的片库」里填写两组连接。地址都要用**手机能访问到的局域网地址**；远程电脑上的 `localhost` 只属于那台电脑。
 3. 点「保存并开始漫游」。App 会从 Amane 取片单和资料、向 Emby 登录并读取影片路径索引，然后直接随机播一部。以后打开不再经过引导，需要改连接时点播放器里的齿轮。
 

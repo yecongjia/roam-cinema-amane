@@ -58,6 +58,42 @@ class RandomBagTest {
     }
 
     @Test
+    fun discardedDrawIsRemovedFromTheBagAndDoesNotBecomeThePreviousFilm() {
+        val bag = RandomBag<Int>(Random(12))
+        bag.reset(listOf(1, 2, 3, 4))
+        val watched = bag.next()!!
+        val unavailable = bag.next()!!
+        assertEquals(unavailable, bag.lastEmitted)
+        bag.discard(unavailable)
+        assertEquals(watched, bag.lastEmitted)
+        assertEquals(3, bag.size)
+        val rest = (1..4).filter { it != watched && it != unavailable }.toSet()
+        assertEquals(rest, setOf(bag.next(), bag.next()))
+        assertEquals(0, bag.remainingCount)
+        val lastWatched = bag.lastEmitted
+        val nextRound = List(3) { bag.next()!! }
+        assertEquals((1..4).filter { it != unavailable }.toSet(), nextRound.toSet())
+        assertNotEquals("a discarded probe must not replace the last film watched", lastWatched, nextRound.first())
+    }
+
+    @Test
+    fun discardedTailLeavesTheLastWatchedFilmAsTheOnlyCandidate() {
+        val bag = RandomBag<Int>(Random(23))
+        bag.reset(listOf(1, 2, 3, 4))
+        val watched = bag.next()!!
+        repeat(3) {
+            val unavailable = bag.next()!!
+            assertNotEquals(watched, unavailable)
+            bag.discard(unavailable)
+            assertEquals(watched, bag.lastEmitted)
+        }
+        assertEquals(1, bag.size)
+        assertEquals(0, bag.remainingCount)
+        // 袋仍允许重抽单例；真正的滑片调用必须拒绝它，避免把唯一可播的旧片当作新一部。
+        assertEquals(watched, bag.next())
+    }
+
+    @Test
     fun resetDeduplicatesAndClearsHistory() {
         val bag = RandomBag<Int>(Random(11))
         bag.reset(listOf(1, 1, 2, 2, 3, 3))

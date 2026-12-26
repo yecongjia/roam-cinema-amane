@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -58,6 +61,9 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,13 +95,19 @@ internal fun PlayerScreen(state: RoamUiState, vm: RoamViewModel, modifier: Modif
     BoxWithConstraints(modifier.background(Ink)) {
         val wide = roamUsesTwoPane(maxWidth.value, maxHeight.value)
         BackHandler(enabled = wide && state.fullscreen) { vm.toggleFullscreen() }
+        val railWidth = when {
+            maxWidth >= 900.dp -> 352.dp
+            maxWidth >= 720.dp -> 316.dp
+            else -> 288.dp
+        }
+        // PlayerView 的 SurfaceView 必须留在同一棵 Compose 树的位置。进全屏或折回只改尺寸，不销毁输出面。
+        PlayerSurface(
+            vm, state.fitMode,
+            if (wide && !state.fullscreen) Modifier.fillMaxHeight().width(maxWidth - railWidth - 1.dp)
+            else Modifier.fillMaxSize(),
+        )
         if (wide && !state.fullscreen) {
-            val railWidth = when {
-                maxWidth >= 900.dp -> 352.dp
-                maxWidth >= 720.dp -> 316.dp
-                else -> 288.dp
-            }
-            Row(Modifier.fillMaxSize().background(Ink)) {
+            Row(Modifier.fillMaxSize()) {
                 PlaybackStage(
                     state, vm, wide = true, canToggleFullscreen = true,
                     modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -119,9 +131,7 @@ private fun PlaybackStage(
     state: RoamUiState, vm: RoamViewModel, wide: Boolean,
     canToggleFullscreen: Boolean = false, immersive: Boolean = false, modifier: Modifier = Modifier,
 ) {
-    Box(modifier.background(Ink)) {
-        PlayerSurface(vm, state.fitMode, Modifier.fillMaxSize())
-
+    Box(modifier) {
         if (!state.frameReady) {
             LoadingVeil(state, wide, Modifier.fillMaxSize())
         }
@@ -337,6 +347,10 @@ private fun CompactCaption(state: RoamUiState, vm: RoamViewModel, modifier: Modi
             Modifier.fillMaxWidth().navigationBarsPadding()
                 .padding(start = 20.dp, end = 16.dp, top = 64.dp, bottom = 14.dp)
         ) {
+            state.actorName?.let { actorName ->
+                ActorModeChip(actorName, vm::exitActorQueue)
+                Spacer(Modifier.height(10.dp))
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                 Column(Modifier.weight(1f)) {
                     Text(compactEyebrow(movie), style = RoamType.eyebrowAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -479,6 +493,10 @@ private fun ControlsOverlay(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding()
                 .padding(horizontal = 18.dp).padding(bottom = 8.dp)
         ) {
+            state.actorName?.let { actorName ->
+                ActorModeChip(actorName, vm::exitActorQueue)
+                Spacer(Modifier.height(10.dp))
+            }
             if (!wide && !immersive) {
                 val movie = state.movie
                 if (movie != null) {
@@ -635,6 +653,11 @@ private fun SideRail(state: RoamUiState, vm: RoamViewModel, modifier: Modifier =
                 enabled = state.source != null && !state.switching,
             )
         }
+        state.actorName?.takeIf { !state.switching && !state.controlsVisible }?.let { actorName ->
+            Box(Modifier.padding(start = 22.dp, end = 22.dp, bottom = 12.dp)) {
+                ActorModeChip(actorName, vm::exitActorQueue)
+            }
+        }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val movie = state.movie
@@ -643,7 +666,7 @@ private fun SideRail(state: RoamUiState, vm: RoamViewModel, modifier: Modifier =
                 movie == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("正在取片…", style = RoamType.bodyMuted)
                 }
-                else -> key(movie.id) { RailDetails(state, movie) }
+                else -> key(movie.id) { RailDetails(state, vm, movie) }
             }
         }
         RailFooter(state, vm)
@@ -659,11 +682,19 @@ private fun RailShuffling(state: RoamUiState) {
         Spacer(Modifier.height(54.dp))
         RoamSpinner(size = 40.dp)
         Spacer(Modifier.height(22.dp))
-        Text("正在翻下一张牌…", style = RoamType.sidebarTitle.copy(textAlign = TextAlign.Center), color = Ivory)
+        Text(
+            state.actorName?.let { "正在翻 $it 的下一张牌…" } ?: "正在翻下一张牌…",
+            style = RoamType.sidebarTitle.copy(textAlign = TextAlign.Center), color = Ivory,
+        )
         Spacer(Modifier.height(10.dp))
         val count = state.catalogCount
+        val actorName = state.actorName
         Text(
-            if (count > 0) "从 $count 部影片里再次纯随机抽取。本轮不放回，不参考历史或口味。" else "从片库里纯随机抽取下一部。",
+            when {
+                actorName != null -> "只在 $actorName 的作品里再次纯随机抽取。本轮不放回，退出后回到全库。"
+                count > 0 -> "从 $count 部影片里再次纯随机抽取。本轮不放回，不参考历史或口味。"
+                else -> "从片库里纯随机抽取下一部。"
+            },
             style = RoamType.bodySmall.copy(color = IvoryMuted, textAlign = TextAlign.Center, lineHeight = 22.sp),
         )
     }
@@ -671,7 +702,7 @@ private fun RailShuffling(state: RoamUiState) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RailDetails(state: RoamUiState, movie: MovieUi) {
+private fun RailDetails(state: RoamUiState, vm: RoamViewModel, movie: MovieUi) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(start = 22.dp, end = 22.dp, top = 18.dp)
@@ -730,14 +761,27 @@ private fun RailDetails(state: RoamUiState, movie: MovieUi) {
             }
         }
 
-        val actors = movie.actors.filter { it.name.isNotBlank() }.distinctBy { it.name }
+        val actors = movie.actors.filter { it.name.isNotBlank() }.distinctBy { it.name.trim() }
         if (actors.isNotEmpty()) {
             RailSectionHeader("演员  /  CAST")
+            Text(
+                "点头像，随机播放这位演员的作品",
+                style = RoamType.caption.copy(color = IvoryFaint),
+                modifier = Modifier.padding(bottom = 9.dp),
+            )
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                actors.take(24).forEach { actor -> ActorTile(actor) }
+                actors.take(24).forEach { actor ->
+                    val actorName = actor.name.trim()
+                    ActorTile(
+                        actor,
+                        selected = state.actorName == actorName,
+                        enabled = !state.switching && state.source != null,
+                        onClick = { vm.playRandomByActor(actorName) },
+                    )
+                }
             }
         }
 
@@ -863,8 +907,9 @@ private fun RailFooter(state: RoamUiState, vm: RoamViewModel) {
         Spacer(Modifier.height(2.dp))
         RoamPrimaryButton(
             text = when {
-                state.switching -> "正在翻下一张牌…"
+                state.switching -> if (state.actorName != null) "正在同演员队列翻牌…" else "正在翻下一张牌…"
                 state.hasNextInTrail -> "下一部 · 回看刚才"
+                state.actorName != null -> "同演员 · 再随机一部"
                 else -> "换一部 · 再随机"
             },
             onClick = vm::requestNext,
@@ -874,7 +919,7 @@ private fun RailFooter(state: RoamUiState, vm: RoamViewModel) {
         )
         Spacer(Modifier.height(9.dp))
         Text(
-            "随机抽取 · 本轮不重复 · 偏好只存本机",
+            if (state.actorName != null) "演员随机 · 本轮不重复 · 偏好只存本机" else "随机抽取 · 本轮不重复 · 偏好只存本机",
             style = RoamType.caption.copy(color = IvoryFaint),
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center,
@@ -898,10 +943,25 @@ private fun PosterArt(url: String?, title: String, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun ActorTile(actor: ActorUi) {
-    Column(Modifier.width(68.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+private fun ActorTile(actor: ActorUi, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    val tile = Modifier.width(72.dp).clip(shape)
+        .then(
+            if (selected) Modifier.background(Coral.copy(alpha = 0.13f)).border(1.dp, Coral.copy(alpha = 0.72f), shape)
+            else Modifier
+        )
+        .clickable(
+            enabled = enabled,
+            onClickLabel = if (selected) "当前演员随机队列" else "随机播放这位演员的作品",
+            role = Role.Button,
+            onClick = onClick,
+        )
+        .padding(vertical = 4.dp)
+        .alpha(if (enabled) 1f else 0.55f)
+    Column(tile, horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
-            Modifier.size(54.dp).clip(CircleShape).background(PanelHigh).border(1.dp, HairlineStrong, CircleShape),
+            Modifier.size(54.dp).clip(CircleShape).background(PanelHigh)
+                .border(if (selected) 2.dp else 1.dp, if (selected) Coral else HairlineStrong, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             if (!actor.imageUrl.isNullOrBlank()) {
@@ -920,9 +980,39 @@ private fun ActorTile(actor: ActorUi) {
         Spacer(Modifier.height(6.dp))
         Text(
             actor.name.trim(),
-            style = RoamType.caption.copy(color = Ivory.copy(alpha = 0.9f), lineHeight = 16.sp),
+            style = RoamType.caption.copy(
+                color = if (selected) CoralSoft else Ivory.copy(alpha = 0.9f),
+                lineHeight = 16.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            ),
             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** 当前演员限定的常驻提示；轻点即退出，不触碰播放器或当前位置。 */
+@Composable
+private fun ActorModeChip(actorName: String, onExit: () -> Unit, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(100.dp)
+    Row(
+        modifier = modifier.clip(shape).background(Color(0xF21B1915))
+            .border(1.dp, Coral.copy(alpha = 0.62f), shape)
+            .semantics { contentDescription = "演员随机 · $actorName，点按退出" }
+            .clickable(onClickLabel = "退出演员随机", role = Role.Button, onClick = onExit)
+            .padding(start = 11.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(Coral))
+        Spacer(Modifier.width(7.dp))
+        Text("演员随机", style = RoamType.pill.copy(color = CoralSoft), maxLines = 1)
+        Spacer(Modifier.width(5.dp))
+        Text("·", style = RoamType.pill.copy(color = IvoryFaint), maxLines = 1)
+        Spacer(Modifier.width(5.dp))
+        Text(
+            actorName, style = RoamType.pill.copy(color = Ivory, fontWeight = FontWeight.SemiBold),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 172.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Icon(Icons.Rounded.Close, contentDescription = null, tint = Ivory, modifier = Modifier.size(15.dp))
     }
 }
 

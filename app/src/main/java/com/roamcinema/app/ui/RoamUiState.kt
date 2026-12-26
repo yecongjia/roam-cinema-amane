@@ -53,6 +53,8 @@ data class RoamUiState(
     val hasNextInTrail: Boolean = false,
     /** 仅当窗口宽且横屏时有效；用户进入沉浸全屏后右侧档案栏隐藏。 */
     val fullscreen: Boolean = false,
+    /** 当前演员随机队列的演员名；null 表示全库随机。队列与足迹只存在本次进程内。 */
+    val actorName: String? = null,
     /** 写入当前 Activity 的 Window.screenBrightness；null 表示沿用系统亮度未改动。 */
     val brightness: Float? = null,
     val adjustmentHint: AdjustmentHint? = null,

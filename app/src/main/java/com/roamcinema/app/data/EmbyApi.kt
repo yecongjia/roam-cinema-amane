@@ -138,7 +138,7 @@ class EmbyApi(private val client: OkHttpClient, private val json: Json) {
         private const val MAX_CATALOG_ITEMS = 1_000_000
 
         /** 只含客户端身份，不含 Token；Token 只在登录成功后放到 X-Emby-Token 头。 */
-        fun clientAuthorization(deviceId: String, version: String = "2.2.0"): String =
+        fun clientAuthorization(deviceId: String, version: String = com.roamcinema.app.BuildConfig.VERSION_NAME): String =
             "Emby Client=\"RoamCinema\", Device=\"Android\", DeviceId=\"${headerSafe(deviceId)}\", Version=\"${headerSafe(version)}\""
 
         private fun headerSafe(value: String): String = value.filterNot { it == '"' || it == '\\' || it.isISOControl() }.take(96)

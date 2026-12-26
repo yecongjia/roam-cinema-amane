@@ -9,7 +9,9 @@ import kotlin.random.Random
 class RandomBag<T>(private val random: Random = Random.Default) {
     private val all = mutableListOf<T>()
     private val remaining = mutableListOf<T>()
-    private var lastEmitted: T? = null
+    var lastEmitted: T? = null
+        private set
+    private var emittedBeforeLastDraw: T? = null
 
     val size: Int get() = all.size
     val remainingCount: Int get() = remaining.size
@@ -20,6 +22,7 @@ class RandomBag<T>(private val random: Random = Random.Default) {
         remaining.clear()
         remaining.addAll(all)
         lastEmitted = null
+        emittedBeforeLastDraw = null
     }
 
     /** 手动选中的同一对象也计入本轮已播放，避免下一轮首抽立刻重复。 */
@@ -36,11 +39,20 @@ class RandomBag<T>(private val random: Random = Random.Default) {
         }
         var index = random.nextInt(remaining.size)
         val previous = lastEmitted
+        emittedBeforeLastDraw = previous
         if (remaining.size == all.size && remaining.size > 1 && previous != null && remaining[index] == previous) {
             index = (index + 1) % remaining.size
         }
         val picked = remaining.removeAt(index)
         lastEmitted = picked
         return picked
+    }
+
+    /** 抽到但无法使用的候选不再进入任何一轮；它也不算上一位真正看过的影片。 */
+    fun discard(item: T) {
+        if (item !in all) return
+        all.remove(item)
+        remaining.remove(item)
+        if (lastEmitted == item) lastEmitted = emittedBeforeLastDraw
     }
 }

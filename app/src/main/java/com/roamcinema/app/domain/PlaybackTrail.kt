@@ -38,6 +38,13 @@ class PlaybackTrail<T> {
         cursor = entries.lastIndex
     }
 
+    /** 留在当前影片，只放弃它之后还没回看的去向；切换播放范围时用。 */
+    fun discardForward(): Boolean {
+        if (cursor !in entries.indices) return false
+        if (cursor < entries.lastIndex) entries.subList(cursor + 1, entries.size).clear()
+        return true
+    }
+
     /** 只更新当前项的已取流数据（例如稍后补齐的演员资料），不移动足迹。 */
     fun replaceCurrent(value: T): Boolean {
         if (cursor !in entries.indices) return false

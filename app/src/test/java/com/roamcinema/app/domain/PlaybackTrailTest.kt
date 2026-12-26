@@ -122,4 +122,33 @@ class PlaybackTrailTest {
         trail.record("C")
         assertEquals(TrailEntry("C", 0L), trail.current)
     }
+
+    @Test
+    fun discardingForwardKeepsThePresentAndItsHistoryForAResetQueue() {
+        val trail = PlaybackTrail<String>()
+        assertFalse(trail.discardForward())
+        trail.record("A")
+        trail.rememberPosition(100L)
+        trail.record("B")
+        trail.rememberPosition(200L)
+        trail.record("C")
+        assertEquals("B", trail.previous()?.value)
+        assertEquals("A", trail.previous()?.value)
+        assertEquals("B", trail.forward()?.value)
+        assertTrue(trail.discardForward())
+        assertEquals("B", trail.current?.value)
+        assertEquals(200L, trail.current?.positionMs)
+        assertFalse(trail.canGoForward)
+        assertEquals("A", trail.previous()?.value)
+        assertNull(trail.previous())
+        assertEquals("B", trail.forward()?.value)
+        assertTrue(trail.discardForward())
+        assertEquals("B", trail.current?.value)
+        assertFalse(trail.canGoForward)
+        trail.record("D")
+        assertEquals("D", trail.current?.value)
+        assertEquals("B", trail.previous()?.value)
+        assertEquals("A", trail.previous()?.value)
+        assertNull(trail.previous())
+    }
 }
