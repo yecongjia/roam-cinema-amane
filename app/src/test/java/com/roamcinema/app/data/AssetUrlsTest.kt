@@ -61,6 +61,33 @@ class AssetUrlsTest {
     }
 
     @Test
+    fun actorAvatarsUseAmaneProxyForExternalImages() {
+        val remote = "https://cdn.example.com/cast/a-01.jpg?token=cdn-only&size=large"
+        val proxied = AssetUrls.resolveActorAvatar(remote, settings)!!
+        assertEquals("http://192.0.2.2:18000/api/resources/proxy?url=" + java.net.URLEncoder.encode(remote, "UTF-8"), proxied)
+        assertTrue(AssetUrls.isSameOrigin(proxied, settings))
+        assertFalse(proxied.contains("must-not-leak"))
+    }
+
+    @Test
+    fun actorAvatarsKeepLocalAndRelativeImagesDirect() {
+        assertEquals(
+            "http://192.0.2.2:18000/api/resources/avatar.jpg",
+            AssetUrls.resolveActorAvatar("  /api/resources/avatar.jpg  ", settings),
+        )
+        assertEquals(
+            "http://192.0.2.2:18000/api/resources/avatar.jpg",
+            AssetUrls.resolveActorAvatar("http://localhost:18000/api/resources/avatar.jpg", settings),
+        )
+        assertEquals(
+            "http://192.0.2.2:18000/api/resources/avatar.jpg",
+            AssetUrls.resolveActorAvatar("http://192.0.2.2:18000/api/resources/avatar.jpg", settings),
+        )
+        assertNull(AssetUrls.resolveActorAvatar("  ", settings))
+        assertNull(AssetUrls.resolveActorAvatar("http://bad host/avatar.jpg", settings))
+    }
+
+    @Test
     fun sameOriginMeansSchemeHostAndPortMatch() {
         assertTrue(AssetUrls.isSameOrigin("http://192.0.2.2:18000/api/resources/abc", settings))
         assertTrue(AssetUrls.isSameOrigin("HTTP://192.0.2.2:18000/api/resources/abc", settings))

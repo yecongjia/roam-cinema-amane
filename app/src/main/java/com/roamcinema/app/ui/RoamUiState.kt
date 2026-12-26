@@ -31,6 +31,15 @@ data class RoamUiState(
     val catalogLoaded: Int = 0,
     val catalogTotal: Int? = null,
     val catalogCount: Int = 0,
+    /** 本次内存片单来自本机快照（没有整库请求 Amane）；手动刷新启用新片单后为 false。 */
+    val catalogFromCache: Boolean = false,
+    /** 本机最近一次成功提交快照的时间；首次尚未保存过时为 null。 */
+    val catalogSyncedAtMs: Long? = null,
+    val catalogRefreshing: Boolean = false,
+    val catalogRefreshLoaded: Int = 0,
+    val catalogRefreshTotal: Int? = null,
+    val catalogRefreshError: String? = null,
+    val catalogRefreshMessage: String? = null,
     val movie: MovieUi? = null,
     val source: ActiveSource? = null,
     val playbackPhase: PlaybackPhase = PlaybackPhase.IDLE,

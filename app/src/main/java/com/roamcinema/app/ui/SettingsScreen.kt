@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -28,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Icon
@@ -49,6 +53,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -57,6 +65,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roamcinema.app.data.ConnectionSettings
 import com.roamcinema.app.domain.AppPhase
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** 初次设置与后续改连接共用。账号只在此表单中短暂停留，保存后交给本机 Keystore 加密。 */
 @Composable
@@ -64,6 +75,7 @@ internal fun SettingsScreen(
     state: RoamUiState,
     onSave: (ConnectionSettings) -> Unit,
     onCancel: () -> Unit,
+    onRefreshCatalog: () -> Unit,
 ) {
     val canCancel = state.settingsOpen && state.phase != AppPhase.SETUP
     val busy = state.settingsSaving
@@ -180,6 +192,67 @@ internal fun SettingsScreen(
                             supporting = "用于向 Emby 登录并请求原片直通。漫游不启用转码，也不扫描或改写 SMB 共享。",
                         )
                     }
+                    if (canCancel) {
+                        val syncedLabel = remember(state.catalogSyncedAtMs) {
+                            state.catalogSyncedAtMs?.let { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(it)) }
+                        }
+                        Spacer(Modifier.height(15.dp))
+                        SettingsSection(number = "03", title = "本机片库快照", subtitle = "下次打开直接读本机，需要时再手动更新") {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                                Box(Modifier.padding(top = 6.dp).size(7.dp).clip(CircleShape).background(if (state.catalogSyncedAtMs != null) Sage else IvoryFaint))
+                                Spacer(Modifier.width(11.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        when {
+                                            state.catalogSyncedAtMs == null -> "尚未保存本机快照"
+                                            state.catalogFromCache -> "正在使用本机快照 · ${state.catalogCount} 部"
+                                            else -> "本机快照已就绪 · ${state.catalogCount} 部"
+                                        },
+                                        style = RoamType.body.copy(color = Ivory),
+                                    )
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        if (syncedLabel != null) "上次同步：$syncedLabel" else "首次完整读取成功后会保存到本机。",
+                                        style = RoamType.caption,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(13.dp))
+                            RefreshCatalogButton(refreshing = state.catalogRefreshing, enabled = !busy && !state.catalogRefreshing, onClick = onRefreshCatalog)
+                            if (state.catalogRefreshing) {
+                                Spacer(Modifier.height(10.dp))
+                                val total = state.catalogRefreshTotal
+                                val progress = if (total != null && total > 0) state.catalogRefreshLoaded.toFloat() / total else null
+                                if (progress != null) {
+                                    Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(100.dp)).background(Color(0xFF302A22))) {
+                                        Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).height(4.dp).clip(RoundedCornerShape(100.dp)).background(CoralSoft))
+                                    }
+                                    Spacer(Modifier.height(7.dp))
+                                }
+                                Text(
+                                    when {
+                                        total != null && total > 0 -> "正在读取 Amane · ${state.catalogRefreshLoaded} / $total"
+                                        state.catalogRefreshLoaded > 0 -> "正在读取 Amane · 已翻阅 ${state.catalogRefreshLoaded} 部"
+                                        else -> "正在连接 Amane，读取完整片单与资料…"
+                                    },
+                                    style = RoamType.caption.copy(color = IvoryMuted),
+                                )
+                            }
+                            if (state.catalogRefreshError != null) {
+                                Spacer(Modifier.height(10.dp))
+                                Text(state.catalogRefreshError, style = RoamType.bodySmall.copy(color = Danger), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            }
+                            if (state.catalogRefreshMessage != null) {
+                                Spacer(Modifier.height(10.dp))
+                                Text(state.catalogRefreshMessage, style = RoamType.bodySmall.copy(color = Sage), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            }
+                            Spacer(Modifier.height(11.dp))
+                            Text(
+                                "刷新按上面已保存的连接读取 Amane 的全部影片资料。成功后更新本机快照，并重新洗牌后续片单；当前播放与回看足迹保留，不会打断。失败则原片库照常使用。",
+                                style = RoamType.caption.copy(lineHeight = 18.sp),
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(19.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)) {
                         InfoNote("凭据保护", "Amane Token 与 Emby 账号密码经 Android Keystore 加密后只留在这台手机；不写日志、不进项目文件。", Modifier.weight(1f))
@@ -222,6 +295,29 @@ internal fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RefreshCatalogButton(refreshing: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(100.dp)
+    val active = enabled || refreshing
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
+            .background(if (active) Color(0xFF251E18) else Color(0xFF1A1713))
+            .border(1.dp, if (active) Coral.copy(alpha = 0.65f) else Hairline, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (refreshing) {
+            RoamSpinner(modifier = Modifier.size(18.dp), size = 18.dp, color = CoralSoft)
+        } else {
+            Icon(Icons.Outlined.Refresh, contentDescription = null, tint = if (active) CoralSoft else IvoryFaint, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(8.dp))
+        Text("刷新片库", style = RoamType.button.copy(color = if (active) CoralSoft else IvoryFaint))
     }
 }
 

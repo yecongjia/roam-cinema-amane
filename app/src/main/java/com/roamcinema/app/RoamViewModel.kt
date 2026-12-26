@@ -21,6 +21,7 @@ import androidx.lifecycle.viewModelScope
 import com.roamcinema.app.data.AmaneApiException
 import com.roamcinema.app.data.ActorDto
 import com.roamcinema.app.data.AssetUrls
+import com.roamcinema.app.data.CatalogLoad
 import com.roamcinema.app.data.ConnectionSettings
 import com.roamcinema.app.data.CredentialUnavailableException
 import com.roamcinema.app.data.EmbySession
@@ -121,6 +122,8 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
     private var embySession: EmbySession? = null
     private var sessionJob: Job? = null
     private var advanceJob: Job? = null
+    private var catalogRefreshJob: Job? = null
+    private var pendingCatalogInstall: PendingCatalogInstall? = null
     private var searchJob: Job? = null
     private var searchPickJob: Job? = null
     private var actorJob: Job? = null
@@ -304,6 +307,9 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         val gen = generation
         sessionJob?.cancel()
         advanceJob?.cancel()
+        catalogRefreshJob?.cancel()
+        catalogRefreshJob = null
+        pendingCatalogInstall = null
         searchJob?.cancel()
         searchPickJob?.cancel()
         searchPickJob = null
@@ -335,43 +341,85 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = RoamUiState(
             phase = AppPhase.STARTUP,
             settings = settings,
-            startupMessage = "正在读取 Amane 片库…",
+            startupMessage = "正在打开本机片库…",
             fitMode = container.preferences.fitMode,
             volumePercent = retainedVolumePercent,
         )
 
         sessionJob = viewModelScope.launch {
             try {
-                val items = api.fetchCatalog(settings) { loaded, total ->
-                    if (gen == generation) {
-                        _ui.update { current ->
-                            current.copy(
-                                catalogLoaded = loaded,
-                                catalogTotal = total ?: current.catalogTotal,
-                                startupDetail = if (total != null && total > 0) "已翻阅 $loaded / $total 部" else null,
+                val cached = withContext(Dispatchers.IO) { container.catalog.load(settings.amaneBaseUrl) }
+                if (gen != generation) return@launch
+                var storageError: String? = null
+                val items = when (cached) {
+                    is CatalogLoad.Hit -> {
+                        _ui.update {
+                            it.copy(catalogFromCache = true, catalogSyncedAtMs = cached.snapshot.syncedAtEpochMs)
+                        }
+                        cached.snapshot.items
+                    }
+                    is CatalogLoad.Miss -> {
+                        _ui.update {
+                            it.copy(
+                                startupMessage = "正在读取 Amane 片库…",
+                                startupDetail = cached.reason ?: "首次打开会在本机保存一份片库快照。",
                             )
                         }
+                        val fetched = api.fetchCatalog(settings) { loaded, total ->
+                            if (gen == generation) {
+                                _ui.update { current ->
+                                    current.copy(
+                                        catalogLoaded = loaded,
+                                        catalogTotal = total ?: current.catalogTotal,
+                                        startupDetail = if (total != null && total > 0) "已翻阅 $loaded / $total 部" else null,
+                                    )
+                                }
+                            }
+                        }
+                        if (gen != generation) return@launch
+                        if (fetched.isEmpty()) {
+                            _ui.update {
+                                it.copy(
+                                    phase = AppPhase.ERROR,
+                                    errorKind = ErrorKind.STARTUP,
+                                    errorTitle = "片库里还没有可播放的影片",
+                                    errorMessage = "Amane 没有返回任何带文件的条目。请先在 Amane 中确认片库与刮削结果。",
+                                )
+                            }
+                            return@launch
+                        }
+                        // 只在完整遍历并去重后提交；写入失败仍可本次播放，下次再尝试整库读取。
+                        val savedAt = withContext(Dispatchers.IO) {
+                            try {
+                                container.catalog.save(settings.amaneBaseUrl, fetched).syncedAtEpochMs
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                storageError = userMessage(e)
+                                null
+                            }
+                        }
+                        if (gen != generation) return@launch
+                        _ui.update { current ->
+                            current.copy(
+                                catalogFromCache = false,
+                                catalogSyncedAtMs = savedAt ?: current.catalogSyncedAtMs,
+                                catalogRefreshError = storageError?.let { "片库已读取，但没能写入本机缓存：$it。下次启动会重新读取 Amane。" },
+                                catalogRefreshMessage = if (savedAt != null) "片库已保存到本机，下次启动会直接读取。" else null,
+                            )
+                        }
+                        fetched
                     }
                 }
                 if (gen != generation) return@launch
-                if (items.isEmpty()) {
-                    _ui.update {
-                        it.copy(
-                            phase = AppPhase.ERROR,
-                            errorKind = ErrorKind.STARTUP,
-                            errorTitle = "片库里还没有可播放的影片",
-                            errorMessage = "Amane 没有返回任何带文件的条目。请先在 Amane 中确认片库与刮削结果。",
-                        )
-                    }
-                    return@launch
-                }
                 bag.reset(items)
                 _ui.update {
                     it.copy(
                         catalogLoaded = items.size,
+                        catalogTotal = items.size,
                         catalogCount = items.size,
                         startupMessage = "正在连接 Emby…",
-                        startupDetail = "Amane 已找到 ${items.size} 部带文件的影片",
+                        startupDetail = if (it.catalogFromCache) "本机快照 · ${items.size} 部带文件的影片" else "Amane 已找到 ${items.size} 部带文件的影片",
                     )
                 }
                 // 索引只保存 Amane 已经返回的元数据。构建在手机上进行，不请求第三套服务，也不影响播放取流。
@@ -470,6 +518,13 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         val item: MetadataItem? = null,
     )
 
+    /** 已完整落盘的新片单；若换片正在进行，就等它停稳后再替换内存随机袋。 */
+    private data class PendingCatalogInstall(
+        val items: List<MetadataItem>,
+        val index: MovieSearchIndex,
+        val syncedAtMs: Long?,
+    )
+
     /** 仅在当前一轮尚未抽过的候选中按需尝试；失败就继续抽下一个，绝不提前访问下一部。 */
     private suspend fun prepareNextCandidate(gen: Int, pool: RandomBag<MetadataItem> = bag): CandidateResult {
         var lastError: String? = null
@@ -540,6 +595,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             noticeJob?.cancel()
             _ui.update { if (it.notice != null) it.copy(notice = null) else it }
         }
+        installPendingCatalogIfIdle()
         attachEmby(prepared, settings, resumeFromMs)
         enrichActors(prepared, gen = generation)
     }
@@ -874,6 +930,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    installPendingCatalogIfIdle()
                     showNotice("其他作品暂不可直通，已进入 $name 的演员随机。")
                 } else {
                     _ui.update { cur ->
@@ -887,6 +944,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    installPendingCatalogIfIdle()
                     showNotice("没能进入 $name 的演员随机：" + (result.failure ?: "没有可用候选。"))
                 }
             } catch (e: CancellationException) {
@@ -904,6 +962,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                    installPendingCatalogIfIdle()
                     showNotice("没能进入 $name 的演员随机：" + userMessage(e))
                 }
             }
@@ -992,6 +1051,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         actorName = null,
                     )
                 }
+                installPendingCatalogIfIdle()
             } else {
                 // 手动换片失败仍可看原片：旧 MediaItem 从未被清掉，这里恢复展示并继续原播放意图。
                 _ui.update { cur ->
@@ -1011,6 +1071,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 player.playWhenReady = before.playIntent && isForeground && !_ui.value.settingsOpen && !_ui.value.searchOpen
+                installPendingCatalogIfIdle()
                 val onlyOne = if (actorDraw) actorBag.size <= 1 else bag.size <= 1
                 if (onlyOne) {
                     showNotice(if (actorDraw) "这位演员目前只有这一部影片。" else "片库里只有这一部影片。")
@@ -1039,6 +1100,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             beginSession(current.settings ?: return)
             return
         }
+        installPendingCatalogIfIdle()
         consecutiveFailures = 0
         bag.reset(catalogItems)
         actorBag = RandomBag()
@@ -1283,6 +1345,131 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         if (_ui.value.adjustmentHint != null) _ui.update { it.copy(adjustmentHint = null) }
     }
 
+    // ---- 本机片库快照：手动刷新只改片单与随机袋，不打断当前解压播放 ----
+
+    /** 只有换片停稳后才替换两个随机袋；已取流画面、播放器和放映足迹都不动。 */
+    private fun installPendingCatalogIfIdle() {
+        if (_ui.value.switching) return
+        val pending = pendingCatalogInstall ?: return
+        pendingCatalogInstall = null
+        catalogItems = pending.items
+        searchIndex = pending.index
+        val current = _ui.value
+        // 刷新开启新一轮：当前片记作本轮已播，下一次全库上滑不会紧挨着重播它。
+        bag.reset(pending.items)
+        pending.items.firstOrNull { it.id == current.movie?.id }?.let { bag.markPlayed(it) }
+        val actorName = current.actorName
+        if (actorName == null) {
+            actorBag = RandomBag()
+        } else {
+            val candidates = ActorCatalog.filmsWithActor(pending.items, actorName)
+            val freshActorBag = RandomBag<MetadataItem>()
+            freshActorBag.reset(candidates)
+            val currentItem = pending.items.firstOrNull { it.id == current.movie?.id }
+            if (currentItem != null && ActorCatalog.hasActor(current.movie, actorName)) freshActorBag.markPlayed(currentItem)
+            actorBag = freshActorBag
+        }
+        _ui.update {
+            it.copy(
+                catalogCount = pending.items.size,
+                catalogSyncedAtMs = pending.syncedAtMs ?: it.catalogSyncedAtMs,
+                catalogFromCache = false,
+                catalogRefreshMessage = "已启用刷新后的片库。",
+            )
+        }
+    }
+
+    /** 从 Amane 重新完整读取；成功后先原子落盘再在本机启用，失败则旧片库和当前播放原样保留。 */
+    fun refreshCatalog() {
+        val current = _ui.value
+        val settings = current.settings
+        if (!current.settingsOpen || settings == null || current.settingsSaving || current.catalogRefreshing) return
+        if (current.phase != AppPhase.READY && current.phase != AppPhase.ERROR) return
+        installPendingCatalogIfIdle()
+        val gen = generation
+        catalogRefreshJob?.cancel()
+        _ui.update {
+            it.copy(
+                catalogRefreshing = true,
+                catalogRefreshLoaded = 0,
+                catalogRefreshTotal = null,
+                catalogRefreshError = null,
+                catalogRefreshMessage = null,
+            )
+        }
+        catalogRefreshJob = viewModelScope.launch {
+            try {
+                val items = api.fetchCatalog(settings) { loaded, total ->
+                    if (gen == generation) {
+                        _ui.update {
+                            it.copy(
+                                catalogRefreshLoaded = loaded,
+                                catalogRefreshTotal = total ?: it.catalogRefreshTotal,
+                            )
+                        }
+                    }
+                }
+                if (gen != generation) return@launch
+                if (items.isEmpty()) throw IOException("Amane 这次没有返回带文件的影片，已保留原片库。")
+                val index = withContext(Dispatchers.Default) { MovieSearchIndex(items) }
+                if (gen != generation) return@launch
+                var storageError: String? = null
+                val savedAt = withContext(Dispatchers.IO) {
+                    try {
+                        container.catalog.save(settings.amaneBaseUrl, items).syncedAtEpochMs
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        storageError = userMessage(e)
+                        null
+                    }
+                }
+                if (gen != generation) return@launch
+                val install = PendingCatalogInstall(items, index, savedAt)
+                if (_ui.value.switching) {
+                    pendingCatalogInstall = install
+                    _ui.update {
+                        it.copy(
+                            catalogRefreshing = false,
+                            catalogSyncedAtMs = savedAt ?: it.catalogSyncedAtMs,
+                            catalogRefreshError = storageError?.let { "新片库已取回，但没能写入本机：$it。当前换片完成后会在本次使用新片单；下次启动仍读取旧快照。" },
+                            catalogRefreshMessage = if (storageError == null) "新片库已保存，将在当前换片完成后启用。" else null,
+                        )
+                    }
+                    if (!_ui.value.settingsOpen) {
+                        showNotice(if (storageError == null) "新片库已保存，当前换片完成后启用。" else "新片库已取回但未能保存；换片完成后会在本次使用。")
+                    }
+                } else {
+                    pendingCatalogInstall = install
+                    installPendingCatalogIfIdle()
+                    _ui.update {
+                        it.copy(
+                            catalogRefreshing = false,
+                            catalogSyncedAtMs = savedAt ?: it.catalogSyncedAtMs,
+                            catalogRefreshError = storageError?.let { "新片库已在本次使用，但没能写入本机：$it。下次启动仍读取旧快照。" },
+                            catalogRefreshMessage = if (storageError == null) "片库已刷新并保存到本机。" else null,
+                        )
+                    }
+                    if (!_ui.value.settingsOpen) {
+                        showNotice(if (storageError == null) "片库已刷新并保存到本机，后续上滑按新片单随机。" else "新片单已在本次使用，但未能写入本机快照。")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == generation) {
+                    _ui.update {
+                        it.copy(
+                            catalogRefreshing = false,
+                            catalogRefreshError = "片库刷新失败，仍保留原片库与当前播放：${userMessage(e)}",
+                        )
+                    }
+                    if (!_ui.value.settingsOpen) showNotice("片库刷新失败，原片库与当前播放照常保留。")
+                }
+            }
+        }
+    }
+
     // ---- 设置与生命周期 ----
 
     fun openSettings() {
@@ -1443,7 +1630,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                         try {
                             val dto: ActorDto = api.getActor(settings, id)
                             actor.copy(
-                                imageUrl = dto.imageUrls.firstNotNullOfOrNull { AssetUrls.resolve(it, settings) },
+                                imageUrl = dto.imageUrls.firstNotNullOfOrNull { AssetUrls.resolveActorAvatar(it, settings) },
                                 overview = dto.overview?.trim()?.takeIf { it.isNotEmpty() },
                             )
                         } catch (e: CancellationException) {

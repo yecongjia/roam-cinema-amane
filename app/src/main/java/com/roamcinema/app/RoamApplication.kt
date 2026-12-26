@@ -6,6 +6,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.roamcinema.app.data.AmaneApi
 import com.roamcinema.app.data.AssetUrls
+import com.roamcinema.app.data.CatalogStore
 import com.roamcinema.app.data.ConnectionSettings
 import com.roamcinema.app.data.CredentialStore
 import com.roamcinema.app.data.EmbyApi
@@ -78,6 +79,7 @@ class AppContainer(application: Application) {
         ?.takeIf { it.isNotBlank() }?.let { "roam-$it" } ?: "roam-cinema-android"
     val credentials: CredentialStore = CredentialStore(application)
     val preferences: LocalPreferences = LocalPreferences(application)
+    val catalog: CatalogStore = CatalogStore(application)
     val activeConnection: ActiveConnection = ActiveConnection()
 
     private val imageClient: OkHttpClient = OkHttpClient.Builder()

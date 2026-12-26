@@ -110,6 +110,7 @@ internal fun RoamApp(vm: RoamViewModel) {
                 state = state,
                 onSave = vm::saveSettings,
                 onCancel = vm::closeSettings,
+                onRefreshCatalog = vm::refreshCatalog,
             )
             state.phase == AppPhase.STARTUP -> StartupScreen(state)
             state.phase == AppPhase.ERROR -> ErrorScreen(

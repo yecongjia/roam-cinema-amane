@@ -49,7 +49,7 @@ object AssetUrls {
                 absolute
             }
         }
-        if (value.startsWith("http://") || value.startsWith("https://")) {
+        if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
             val parsed = value.toHttpUrlOrNull() ?: return null
             return if (parsed.host.lowercase() in loopback && parsed.port == base.port) {
                 base.newBuilder().encodedPath(parsed.encodedPath).encodedQuery(parsed.encodedQuery)
@@ -65,6 +65,24 @@ object AssetUrls {
         val target = url.toHttpUrlOrNull() ?: return false
         val base = settings.amaneBaseUrl.toHttpUrlOrNull() ?: return false
         return target.scheme == base.scheme && target.host.equals(base.host, ignoreCase = true) && target.port == base.port
+    }
+
+    /**
+     * 演员头图来自外站时经 Amane 自己的图片代理取回，避免外站防盗链或 CORS 导致灰占位。
+     * 同源或相对资源仍直连；代理目标只放在 Amane 的同源查询参数中，Bearer 只由图片拦截器发往 Amane。
+     */
+    fun resolveActorAvatar(raw: String?, settings: ConnectionSettings): String? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val absoluteHttp = value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)
+        if (!absoluteHttp) return resolve(value, settings)
+        val resolved = resolve(value, settings) ?: return null
+        if (isSameOrigin(resolved, settings)) return resolved
+        val base = settings.amaneBaseUrl.toHttpUrlOrNull() ?: return null
+        return base.newBuilder()
+            .addPathSegments("api/resources/proxy")
+            .addQueryParameter("url", value)
+            .build()
+            .toString()
     }
 
     fun collectStrings(element: JsonElement?, into: MutableList<String>) {
