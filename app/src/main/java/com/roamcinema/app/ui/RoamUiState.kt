@@ -73,6 +73,8 @@ data class RoamUiState(
     val notice: RoamNotice? = null,
     val seekHint: SeekHint? = null,
     val scrubbing: Boolean = false,
+    /** 本次拖动开始时的播放位置；拖动期间用它与目标位置计算实时的快进/后退量。 */
+    val scrubStartMs: Long? = null,
     val scrubTargetMs: Long? = null,
     /** 手机端片库搜索；打开期间暂停当前片但保留其 URL 与播放位置。 */
     val searchOpen: Boolean = false,

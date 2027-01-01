@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -46,6 +47,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -61,6 +63,8 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -84,6 +88,7 @@ import com.roamcinema.app.domain.SourceOrigin
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 漫游的放映页。外屏与内屏竖屏都用单列紧凑放映；只有展开横屏（宽且宽于高，宽≥600dp）
@@ -131,31 +136,46 @@ private fun PlaybackStage(
     state: RoamUiState, vm: RoamViewModel, wide: Boolean,
     canToggleFullscreen: Boolean = false, immersive: Boolean = false, modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val xDpi = remember(context, configuration) { context.resources.displayMetrics.xdpi }
     Box(modifier) {
         if (!state.frameReady) {
             LoadingVeil(state, wide, Modifier.fillMaxSize())
         }
 
         // 透明手势层盖在视频和加载画面之上，但位于控件之下。
-        Box(Modifier.fillMaxSize().stageGestures(vm, state.movie?.id, state.fitMode, state.videoAspectRatio))
+        Box(Modifier.fillMaxSize().stageGestures(vm, state.movie?.id, state.fitMode, state.videoAspectRatio, immersive, xDpi))
 
         if (state.frameReady) {
             if (state.controlsVisible) {
-                ControlsOverlay(state, vm, wide, canToggleFullscreen, immersive, Modifier.fillMaxSize())
+                ControlsOverlay(state, vm, wide, canToggleFullscreen, Modifier.fillMaxSize())
             } else if (!immersive) {
                 StageTopBar(state, vm, Modifier.align(Alignment.TopCenter), canToggleFullscreen)
                 if (!wide) CompactCaption(state, vm, Modifier.align(Alignment.BottomCenter))
             }
         }
 
-        state.seekHint?.let { hint ->
+        // 拖动中直接按当前起点与目标位置重算，让手指移动多少、进退了多久都看得见。
+        val seekText = if (state.scrubbing) {
+            val start = state.scrubStartMs
+            val target = state.scrubTargetMs
+            if (start != null && target != null) formatSeekFeedback(start, target) else null
+        } else {
+            state.seekHint?.text
+        }
+        if (seekText != null) {
             Box(
-                Modifier.align(Alignment.Center).padding(bottom = 96.dp)
+                Modifier.align(Alignment.TopCenter).displayCutoutPadding()
+                    .padding(top = 84.dp, start = 20.dp, end = 20.dp)
                     .clip(RoundedCornerShape(100.dp)).background(Color(0xE6171511))
                     .border(1.dp, HairlineStrong, RoundedCornerShape(100.dp))
                     .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
-                Text(hint.text, style = RoamType.pill.copy(fontSize = 12.sp, letterSpacing = 0.3.sp), color = Ivory)
+                Text(
+                    seekText, style = RoamType.pill.copy(fontSize = 12.sp, letterSpacing = 0.3.sp),
+                    color = Ivory, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
@@ -417,7 +437,7 @@ private fun AdjustmentHud(hint: AdjustmentHint, modifier: Modifier = Modifier) {
 @Composable
 private fun ControlsOverlay(
     state: RoamUiState, vm: RoamViewModel, wide: Boolean, canToggleFullscreen: Boolean,
-    immersive: Boolean = false, modifier: Modifier = Modifier,
+    modifier: Modifier = Modifier,
 ) {
     Box(
         modifier.background(
@@ -497,7 +517,7 @@ private fun ControlsOverlay(
                 ActorModeChip(actorName, vm::exitActorQueue)
                 Spacer(Modifier.height(10.dp))
             }
-            if (!wide && !immersive) {
+            if (!wide) {
                 val movie = state.movie
                 if (movie != null) {
                     Text("正在放映  /  " + movie.code.ifBlank { "ROAM" }, style = RoamType.eyebrowAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1080,7 +1100,9 @@ private fun Modifier.stageGestures(
     movieId: Int?,
     fitMode: FitMode,
     videoAspectRatio: Float?,
-): Modifier = pointerInput(vm, movieId, fitMode, videoAspectRatio) {
+    immersive: Boolean,
+    xDpi: Float,
+): Modifier = pointerInput(vm, movieId, fitMode, videoAspectRatio, immersive, xDpi) {
     val slop = viewConfiguration.touchSlop
     val swipeThreshold = 64.dp.toPx()
     val doubleTapWindow = viewConfiguration.doubleTapTimeoutMillis.toLong()
@@ -1091,7 +1113,7 @@ private fun Modifier.stageGestures(
             val stageHeight = size.height.toFloat()
             val bounds = videoDisplayBounds(stageWidth, stageHeight, fitMode, videoAspectRatio)
             val firstResult = trackRoamGesture(
-                first, vm, stageWidth, stageHeight, slop, gestureZoneAt(first.position.x, bounds),
+                first, vm, stageWidth, stageHeight, slop, gestureZoneAt(first.position.x, bounds), immersive, xDpi,
             )
             when (firstResult.kind) {
                 GestureKind.TAP -> {
@@ -1100,7 +1122,7 @@ private fun Modifier.stageGestures(
                         vm.toggleControls()
                     } else {
                         val secondResult = trackRoamGesture(
-                            second, vm, stageWidth, stageHeight, slop, gestureZoneAt(second.position.x, bounds),
+                            second, vm, stageWidth, stageHeight, slop, gestureZoneAt(second.position.x, bounds), immersive, xDpi,
                         )
                         when {
                             secondResult.kind == GestureKind.TAP -> vm.seekBy(if (secondResult.upX < stageWidth / 2f) -10 else 10)
@@ -1136,6 +1158,8 @@ private suspend fun AwaitPointerEventScope.trackRoamGesture(
     height: Float,
     slop: Float,
     zone: StageGestureZone,
+    immersive: Boolean,
+    xDpi: Float,
 ): GestureResult {
     val start = down.position
     val id = down.id
@@ -1186,7 +1210,11 @@ private suspend fun AwaitPointerEventScope.trackRoamGesture(
             }
             when (drag) {
                 DragAxis.HORIZONTAL -> {
-                    vm.scrubBy(total.x / width.coerceAtLeast(1f))
+                    if (immersive) {
+                        vm.scrubByDistance(total.x, xDpi)
+                    } else {
+                        vm.scrubBy(total.x / width.coerceAtLeast(1f))
+                    }
                     change.consume()
                 }
                 DragAxis.VERTICAL -> {
@@ -1273,6 +1301,35 @@ internal fun formatPlaybackTime(ms: Long): String {
         String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
         String.format(Locale.ROOT, "%d:%02d", minutes, seconds)
+    }
+}
+
+/** 快进/后退量的可读中文时长；按最接近的整秒展示，不足一秒时不虚报成 0 秒。 */
+internal fun formatSeekDuration(durationMs: Long): String {
+    val milliseconds = durationMs.coerceAtLeast(0L)
+    val totalSeconds = (milliseconds / 1000.0).roundToInt()
+    if (totalSeconds == 0) return "$milliseconds 毫秒"
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return buildString {
+        if (hours > 0) append("$hours 小时")
+        if (hours > 0 && (minutes > 0 || seconds > 0)) append(' ')
+        if (minutes > 0) append("$minutes 分钟")
+        if (minutes > 0 && seconds > 0) append(' ')
+        if (seconds > 0) append("$seconds 秒")
+    }
+}
+
+/** 快进、后退与轻推进度条的顶部反馈：同时给出本次实际位移和落点。 */
+internal fun formatSeekFeedback(startMs: Long, targetMs: Long): String {
+    val from = startMs.coerceAtLeast(0L)
+    val to = targetMs.coerceAtLeast(0L)
+    if (to == from) return "定位 ${formatPlaybackTime(to)}"
+    return if (to > from) {
+        "快进 ${formatSeekDuration(to - from)} · 到 ${formatPlaybackTime(to)}"
+    } else {
+        "后退 ${formatSeekDuration(from - to)} · 到 ${formatPlaybackTime(to)}"
     }
 }
 

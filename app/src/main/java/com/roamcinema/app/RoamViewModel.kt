@@ -47,11 +47,13 @@ import com.roamcinema.app.domain.PlaybackTrail
 import com.roamcinema.app.domain.PreparedMovie
 import com.roamcinema.app.domain.RandomBag
 import com.roamcinema.app.domain.RoamNotice
+import com.roamcinema.app.domain.SeekDrag
 import com.roamcinema.app.domain.MAX_SEARCH_QUERY_LENGTH
 import com.roamcinema.app.domain.SEARCH_RESULT_LIMIT
 import com.roamcinema.app.domain.SeekHint
 import com.roamcinema.app.ui.AdjustmentHint
 import com.roamcinema.app.ui.RoamUiState
+import com.roamcinema.app.ui.formatSeekFeedback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,7 +73,6 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlin.math.roundToLong
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
@@ -576,6 +577,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 videoHardware = null,
                 controlsVisible = false,
                 scrubbing = false,
+                scrubStartMs = null,
                 scrubTargetMs = null,
                 seekHint = null,
                 adjustmentHint = null,
@@ -659,6 +661,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     phase = AppPhase.ERROR,
                     scrubbing = false,
+                    scrubStartMs = null,
                     scrubTargetMs = null,
                     errorKind = ErrorKind.PLAYBACK,
                     errorTitle = "连续几部都没能播放",
@@ -701,6 +704,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 searchError = null,
                 controlsVisible = false,
                 scrubbing = false,
+                scrubStartMs = null,
                 scrubTargetMs = null,
                 seekHint = null,
             )
@@ -883,7 +887,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 switching = true, source = null, playbackPhase = PlaybackPhase.BUFFERING,
-                frameReady = false, controlsVisible = false, scrubbing = false, scrubTargetMs = null,
+                frameReady = false, controlsVisible = false, scrubbing = false, scrubStartMs = null, scrubTargetMs = null,
                 seekHint = null, playIntent = true, videoDecoder = null, audioDecoder = null, videoHardware = null,
                 errorKind = null, errorTitle = null, errorMessage = null,
             )
@@ -1002,6 +1006,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
                 frameReady = false,
                 controlsVisible = false,
                 scrubbing = false,
+                scrubStartMs = null,
                 scrubTargetMs = null,
                 seekHint = null,
                 playIntent = true,
@@ -1177,7 +1182,8 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         val current = _ui.value
         if (!canSeek(current)) return
         val duration = safeDuration(current.durationMs)
-        val target = (player.currentPosition + seconds * 1000L).coerceIn(0L, if (duration > 0) duration else Long.MAX_VALUE)
+        val origin = player.currentPosition.coerceAtLeast(0L)
+        val target = (origin + seconds * 1000L).coerceIn(0L, if (duration > 0) duration else Long.MAX_VALUE)
         val wasEnded = current.playbackPhase == PlaybackPhase.ENDED
         player.seekTo(target)
         val resumed = wasEnded && (duration <= 0 || target < duration)
@@ -1187,7 +1193,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _ui.update { it.copy(positionMs = target) }
         }
-        showSeekHint(if (seconds > 0) "快进 $seconds 秒" else "后退 ${abs(seconds)} 秒")
+        showSeekHint(formatSeekFeedback(origin, target))
         if (current.controlsVisible) scheduleHideControls()
     }
 
@@ -1203,12 +1209,14 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         scrubActive = true
-        scrubStartMs = player.currentPosition.coerceAtLeast(0L)
+        val origin = player.currentPosition.coerceAtLeast(0L)
+        scrubStartMs = origin
         controlsJob?.cancel()
         _ui.update {
             it.copy(
                 scrubbing = true,
-                scrubTargetMs = scrubStartMs,
+                scrubStartMs = origin,
+                scrubTargetMs = origin,
                 controlsVisible = if (keepControls) it.controlsVisible else false,
             )
         }
@@ -1221,6 +1229,15 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         val duration = safeDuration(current.durationMs).takeIf { it > 0 } ?: return
         val span = minOf(duration, MAX_SCRUB_SPAN_MS).coerceAtLeast(1L)
         val target = (scrubStartMs + fraction.coerceIn(-1f, 1f) * span).roundToLong().coerceIn(0L, duration)
+        _ui.update { if (it.scrubbing) it.copy(scrubTargetMs = target) else it }
+    }
+
+    /** 沉浸全屏里按画面上的物理拖动距离定位；与 dp 密度脱钩，1 厘米固定对应 30 秒。 */
+    fun scrubByDistance(distancePx: Float, xDpi: Float) {
+        if (!scrubActive) return
+        val current = _ui.value
+        val duration = safeDuration(current.durationMs).takeIf { it > 0 } ?: return
+        val target = SeekDrag.targetMs(scrubStartMs, SeekDrag.deltaMs(distancePx, xDpi), duration)
         _ui.update { if (it.scrubbing) it.copy(scrubTargetMs = target) else it }
     }
 
@@ -1238,6 +1255,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         scrubActive = false
         val current = _ui.value
         val target = current.scrubTargetMs ?: return
+        val origin = current.scrubStartMs ?: scrubStartMs
         val duration = safeDuration(current.durationMs)
         val wasEnded = current.playbackPhase == PlaybackPhase.ENDED
         player.seekTo(target)
@@ -1246,21 +1264,21 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
             player.playWhenReady = isForeground && !current.settingsOpen
             _ui.update {
                 it.copy(
-                    scrubbing = false, scrubTargetMs = null, positionMs = target,
+                    scrubbing = false, scrubStartMs = null, scrubTargetMs = null, positionMs = target,
                     playbackPhase = PlaybackPhase.BUFFERING, playIntent = true,
                 )
             }
         } else {
-            _ui.update { it.copy(scrubbing = false, scrubTargetMs = null, positionMs = target) }
+            _ui.update { it.copy(scrubbing = false, scrubStartMs = null, scrubTargetMs = null, positionMs = target) }
         }
-        showSeekHint("跳转到 ${clock(target)}")
+        showSeekHint(formatSeekFeedback(origin, target))
         if (_ui.value.controlsVisible) scheduleHideControls()
     }
 
     fun cancelScrubbing() {
         if (!scrubActive) return
         scrubActive = false
-        _ui.update { it.copy(scrubbing = false, scrubTargetMs = null) }
+        _ui.update { it.copy(scrubbing = false, scrubStartMs = null, scrubTargetMs = null) }
         if (_ui.value.controlsVisible) scheduleHideControls()
     }
 
@@ -1483,7 +1501,7 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 settingsOpen = true, settingsError = null, controlsVisible = false,
-                scrubbing = false, scrubTargetMs = null,
+                scrubbing = false, scrubStartMs = null, scrubTargetMs = null,
             )
         }
     }
@@ -1680,14 +1698,6 @@ class RoamViewModel(application: Application) : AndroidViewModel(application) {
     private fun short(value: String): String = compact(value).take(140).ifEmpty { "未知错误" }
 
     private fun shortText(value: String, max: Int): String = value.replace(Regex("\\s+"), " ").trim().take(max)
-
-    private fun clock(ms: Long): String {
-        val totalSeconds = (ms.coerceAtLeast(0L) / 1000L)
-        val hours = totalSeconds / 3600L
-        val minutes = (totalSeconds % 3600L) / 60L
-        val seconds = totalSeconds % 60L
-        return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds) else "%02d:%02d".format(minutes, seconds)
-    }
 
     override fun onCleared() {
         try {

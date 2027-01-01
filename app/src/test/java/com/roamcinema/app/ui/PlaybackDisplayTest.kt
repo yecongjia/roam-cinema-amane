@@ -23,6 +23,22 @@ class PlaybackDisplayTest {
     }
 
     @Test
+    fun formatsSeekFeedbackWithAmountAndLandingPosition() {
+        assertEquals("快进 30 秒 · 到 0:40", formatSeekFeedback(10_000L, 40_000L))
+        assertEquals("后退 1 分钟 · 到 1:05", formatSeekFeedback(125_000L, 65_000L))
+        assertEquals("快进 1 分钟 30 秒 · 到 1:30", formatSeekFeedback(0L, 90_000L))
+        assertEquals("快进 1 小时 1 秒 · 到 1:00:01", formatSeekFeedback(0L, 3_601_000L))
+        assertEquals("定位 0:12", formatSeekFeedback(12_000L, 12_000L))
+        assertEquals("快进 400 毫秒 · 到 0:01", formatSeekFeedback(1_000L, 1_400L))
+        assertEquals("0 毫秒", formatSeekDuration(0L))
+        assertEquals("30 秒", formatSeekDuration(29_940L))
+        assertEquals("42 秒", formatSeekDuration(42_000L))
+        assertEquals("59 秒", formatSeekDuration(59_000L))
+        assertEquals("1 分钟", formatSeekDuration(60_000L))
+        assertEquals("2 小时 5 分钟", formatSeekDuration(7_500_000L))
+    }
+
+    @Test
     fun formatsRuntimeInReadableMinutesAndHours() {
         assertEquals("", formatRuntime(0))
         assertEquals("", formatRuntime(-3))
